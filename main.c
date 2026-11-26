@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -14,7 +15,7 @@
 #include <sys/user.h>
 #include <sys/time.h>
 
-#define APP_VERSION "1.4"
+#define APP_VERSION "1.5"
 #define PAYLOAD_NAME "autokstuff.elf"
 
 typedef struct notify_request {
@@ -104,6 +105,122 @@ static int mount2(const char *src, const char *dst, const char *type) {
     return nmount(iov, IOVEC_SIZE(iov), 0);
 }
 
+static int mount_nullfs(const char *src, const char *dst) {
+    struct iovec iov[] = {
+        IOVEC_ENTRY("fstype"),
+        IOVEC_ENTRY("nullfs"),
+        IOVEC_ENTRY("target"),
+        IOVEC_ENTRY(src),
+        IOVEC_ENTRY("fspath"),
+        IOVEC_ENTRY(dst),
+    };
+
+    return nmount(iov, IOVEC_SIZE(iov), 0);
+}
+
+typedef struct mounted_path {
+    char path[PATH_MAX];
+    struct mounted_path *next;
+} mounted_path_t;
+
+typedef struct backport_mounts {
+    char *fakelib_path;
+    mounted_path_t *app0_paths;
+} backport_mounts_t;
+
+static int remember_mount(mounted_path_t **mounts, const char *path) {
+    mounted_path_t *mount = malloc(sizeof(*mount));
+    if (!mount) {
+        return -1;
+    }
+
+    int path_len = snprintf(mount->path, sizeof(mount->path), "%s", path);
+    if (path_len < 0 || path_len >= sizeof(mount->path)) {
+        free(mount);
+        return -1;
+    }
+
+    mount->next = *mounts;
+    *mounts = mount;
+    return 0;
+}
+
+static int mount_app_root_backport(const char *sandbox_id, const char *backport_path,
+                                   mounted_path_t **mounts) {
+    DIR *dir = opendir(backport_path);
+    if (!dir) {
+        printf("[WARNING] Failed to open backport directory %s: %s\n",
+               backport_path, strerror(errno));
+        return 0;
+    }
+
+    int mounted_count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (strcmp(entry->d_name, "fakelib") == 0) {
+            continue;
+        }
+
+        char src[PATH_MAX];
+        char dst[PATH_MAX];
+        int src_len = snprintf(src, sizeof(src), "%s/%s", backport_path, entry->d_name);
+        int dst_len = snprintf(dst, sizeof(dst), "/mnt/sandbox/%s/app0/%s",
+                               sandbox_id, entry->d_name);
+        if (src_len < 0 || src_len >= sizeof(src) ||
+            dst_len < 0 || dst_len >= sizeof(dst)) {
+            printf("[WARNING] Backport path is too long: %s\n", entry->d_name);
+            continue;
+        }
+
+        struct stat src_st;
+        struct stat dst_st;
+        if (stat(src, &src_st) != 0) {
+            printf("[WARNING] Failed to stat backport source %s: %s\n",
+                   src, strerror(errno));
+            continue;
+        }
+        if (stat(dst, &dst_st) != 0) {
+            printf("[WARNING] Backport destination does not exist: %s\n", dst);
+            continue;
+        }
+
+        const char *type = NULL;
+        int res;
+        if (S_ISDIR(src_st.st_mode) && S_ISDIR(dst_st.st_mode)) {
+            type = "unionfs";
+            res = mount2(src, dst, type);
+        } else if (S_ISREG(src_st.st_mode) && S_ISREG(dst_st.st_mode)) {
+            type = "nullfs";
+            res = mount_nullfs(src, dst);
+        } else {
+            printf("[WARNING] Backport source and destination types do not match: %s -> %s\n",
+                   src, dst);
+            continue;
+        }
+
+        if (res != 0) {
+            printf("[WARNING] Failed to mount %s with %s on %s (errno: %d, %s)\n",
+                   src, type, dst, errno, strerror(errno));
+            continue;
+        }
+
+        if (remember_mount(mounts, dst) != 0) {
+            printf("[WARNING] Failed to track mount %s; unmounting it\n", dst);
+            unmount(dst, MNT_FORCE);
+            continue;
+        }
+
+        mounted_count++;
+        printf("[INFO] Mounted backport %s with %s on %s\n", src, type, dst);
+    }
+
+    closedir(dir);
+    return mounted_count;
+}
+
 
 static char *mount_fakelibs(const char *sandbox_id, const char *fake_path, pid_t pid, char *random_folder) {
     struct stat st;
@@ -131,7 +248,23 @@ static char *mount_fakelibs(const char *sandbox_id, const char *fake_path, pid_t
     return fake_mount_path;
 }
 
-static void cleanup_game(pid_t pid, const char *sandbox_id, char *fake_mount_path) {
+static void cleanup_game(pid_t pid, const char *sandbox_id, backport_mounts_t *mounts) {
+    (void)pid;
+
+    // app_root overlay mounts must be removed as soon as the game exits so they do not
+    // interfere with the system tearing down app0.
+    mounted_path_t *mount = mounts->app0_paths;
+    while (mount) {
+        mounted_path_t *next = mount->next;
+        printf("[INFO] Unmounting %s\n", mount->path);
+        if (unmount(mount->path, 0) != 0) {
+            printf("[WARNING] Failed to unmount %s: %s\n",
+                   mount->path, strerror(errno));
+        }
+        free(mount);
+        mount = next;
+    }
+
     // Wait for sandbox to be cleaned up by the system
     char sandbox_app0[PATH_MAX];
     snprintf(sandbox_app0, sizeof(sandbox_app0), "/mnt/sandbox/%s/app0", sandbox_id);
@@ -153,9 +286,15 @@ static void cleanup_game(pid_t pid, const char *sandbox_id, char *fake_mount_pat
         printf("[INFO] Sandbox cleaned up after %d seconds\n", wait_count);
     }
 
-    // Unmount the fakelibs
-    printf("[INFO] Unmounting %s\n", fake_mount_path);
-    unmount(fake_mount_path, 0);
+    // Unmount the fakelibs.
+    if (mounts->fakelib_path) {
+        printf("[INFO] Unmounting %s\n", mounts->fakelib_path);
+        if (unmount(mounts->fakelib_path, 0) != 0) {
+            printf("[WARNING] Failed to unmount %s: %s\n",
+                   mounts->fakelib_path, strerror(errno));
+        }
+        free(mounts->fakelib_path);
+    }
 
     // Remove the entire sandbox directory
     char sandbox_dir[PATH_MAX];
@@ -169,7 +308,7 @@ static void cleanup_game(pid_t pid, const char *sandbox_id, char *fake_mount_pat
         printf("[WARNING] Failed to remove directory: %s\n", strerror(errno));
     }
 
-    free(fake_mount_path);
+    free(mounts);
     printf("[INFO] Cleanup finished.\n");
 }
 
@@ -205,27 +344,48 @@ static char* find_random_folder(const char* sandbox_id) {
     return NULL;
 }
 
-static char* backport(int child_pid, const char* title_id, const char* fake_path, const char* sandbox_id) {
-    // Find random folder
-    char* random_folder = find_random_folder(sandbox_id);
-    if (!random_folder) {
-        printf("[WARNING] Failed to find random folder for %s\n", title_id);
-        return NULL;
+static backport_mounts_t* backport(int child_pid, const char* title_id,
+                                   const char* fake_path, const char* backport_path,
+                                   const char* sandbox_id) {
+    char* random_folder = NULL;
+    if (fake_path) {
+        random_folder = find_random_folder(sandbox_id);
+        if (!random_folder) {
+            printf("[WARNING] Failed to find random folder for %s\n", title_id);
+            fake_path = NULL;
+        }
     }
 
     notify("%s is running, backporting from %s...", title_id,
            strncmp(fake_path, "/data/", 6) ? "game sandbox" : "user data");
     printf("[INFO] %s is running (pid %d) in sandbox %s, backporting...\n", title_id, child_pid, sandbox_id);
 
-    char* fake_mount_path = mount_fakelibs(sandbox_id, fake_path, child_pid, random_folder);
+    backport_mounts_t *mounts = calloc(1, sizeof(*mounts));
+    if (!mounts) {
+        free(random_folder);
+        return NULL;
+    }
 
-    if (fake_mount_path) {
+    if (fake_path) {
+        mounts->fakelib_path = mount_fakelibs(
+            sandbox_id, fake_path, child_pid, random_folder);
+    }
+    int app_root_mount_count = 0;
+    if (backport_path) {
+        app_root_mount_count = mount_app_root_backport(
+            sandbox_id, backport_path, &mounts->app0_paths);
+    }
+
+    if (mounts->fakelib_path || app_root_mount_count > 0) {
         notify("Backport successful");
         printf("[INFO] Backport successful\n");
+    } else {
+        free(mounts);
+        mounts = NULL;
     }
 
     free(random_folder);
-    return fake_mount_path;
+    return mounts;
 }
 
 // from john-tornblom
@@ -375,6 +535,9 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
     }
 
     char fakelib_src_path[PATH_MAX];
+    char backport_src_path[PATH_MAX];
+    int has_fakelib = 0;
+    int has_app_root = 0;
 
     // Disable switches check
     if (stat("/data/autokstuff/backport.off", &st) == 0) {
@@ -388,32 +551,55 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
         }
     }
 
-    // Locate fakelib. Default order: sandbox, then /data.
-    // If <title_id>.override exists, the order is reversed.
+    // Locate fakelib. Default order: sandbox, then /data. An enabled
+    // backport's fakelib takes priority over both locations.
     if (do_backport) {
         snprintf(fakelib_src_path, sizeof(fakelib_src_path),
                  "/data/autokstuff/fakelib/%s.override", title_id);
         int data_first = (stat(fakelib_src_path, &st) == 0);
 
-        int found = 0;
-        for (int i = 0; i < 2 && !found; i++) {
+        snprintf(backport_src_path, sizeof(backport_src_path),
+                 "/data/autokstuff/backport/%s.override", title_id);
+        int backport_enabled = (stat(backport_src_path, &st) == 0);
+
+        snprintf(backport_src_path, sizeof(backport_src_path),
+                 "/data/autokstuff/backport/%s", title_id);
+        has_app_root = (backport_enabled &&
+                        stat(backport_src_path, &st) == 0 &&
+                        S_ISDIR(st.st_mode));
+
+        // An enabled backport's own fakelib takes priority over all other
+        // fakelib locations.
+        if (has_app_root) {
+            snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+                     "%s/fakelib", backport_src_path);
+            has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
+                           S_ISDIR(st.st_mode));
+        }
+
+        for (int i = 0; i < 2 && !has_fakelib; i++) {
             if ((i == 0) == data_first)
                 snprintf(fakelib_src_path, sizeof(fakelib_src_path),
                          "/data/autokstuff/fakelib/%s", title_id);
             else
                 snprintf(fakelib_src_path, sizeof(fakelib_src_path),
                          "/mnt/sandbox/%s/app0/fakelib", sandbox_id);
-            found = (stat(fakelib_src_path, &st) == 0);
+            has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
+                           S_ISDIR(st.st_mode));
         }
-        if (!found) {
+
+        if (!has_fakelib && !has_app_root) {
             do_backport = 0;
         }
     }
 
-    char* fake_mount_path = NULL;
+    backport_mounts_t *mounts = NULL;
 
     if (do_backport) {
-        fake_mount_path = backport(child_pid, title_id, fakelib_src_path, sandbox_id);
+        mounts = backport(child_pid, title_id,
+                          has_fakelib ? fakelib_src_path : NULL,
+                          has_app_root ? backport_src_path : NULL,
+                          sandbox_id);
     }
 
     if (do_kstuff_toggle) {
@@ -425,8 +611,8 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
         process_game(option, child_pid, delay);
     }
 
-    if (do_backport && fake_mount_path) {
-        cleanup_game(child_pid, sandbox_id, fake_mount_path);
+    if (do_backport && mounts) {
+        cleanup_game(child_pid, sandbox_id, mounts);
     }
 }
 

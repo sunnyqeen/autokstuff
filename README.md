@@ -31,6 +31,17 @@ Automatically pause Kstuff when running homebrew games on your PS5 using the Kst
    The dump's `fakelib` folder is then only the fallback.\
    If the preferred folder does not exist, the other one is used.\
    \
+   To overlay files in the game's `app_root`, create\
+   `/data/autokstuff/backport/PPSA12345` and enable it by creating\
+   `/data/autokstuff/backport/PPSA12345.override`.\
+   Entries directly inside this folder are the `app_root` overlay and are\
+   mounted onto matching paths in the game's `app_root`.\
+   The matching destination file or folder must already exist.\
+   All mounts are removed when the game exits.\
+   If the backport contains a `fakelib` folder,\
+   it is mounted before checking the other fakelib locations and\
+   is not included in the `app_root` overlay.\
+   \
    To disable `BackPork` function.\
    Create new empty file `/data/autokstuff/backport.off` to disable for all.\
    Or `/data/autokstuff/fakelib/PPSA12345.off` to disable for the target title id.\
