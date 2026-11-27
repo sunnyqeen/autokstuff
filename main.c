@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,11 +10,16 @@
 #include <stdarg.h>
 
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
 #include <sys/time.h>
+
+#include "smp/sm_runtime.h"
+#include "smp/sm_shellcore_hooks.h"
+#include "smp/sm_shellcore_service.h"
 
 #define APP_VERSION "1.5"
 #define PAYLOAD_NAME "autokstuff.elf"
@@ -47,50 +53,36 @@ static void notify(const char* fmt, ...) {
 #define IOVEC_ENTRY(x) {x ? (char *)x : 0, x ? strlen(x) + 1 : 0}
 #define IOVEC_SIZE(x) (sizeof(x) / sizeof(struct iovec))
 
-static int cleanup_directory(const char *path) {
-    DIR *d = opendir(path);
-    if (!d) {
-        return -1;
-    }
+#define NSFS_CONTROL_DEVICE "/dev/nsfsctl"
+#define NSFS_IOCTL_CREATE_REDIRECT 0xC0406E00UL
+#define NSFS_IOCTL_DELETE_REDIRECT 0xC0406E01UL
+#define NSFS_REDIRECT_OVERLAY 1u
+#define NSFS_REDIRECT_PLAIN 2u
+#define NSFS_SCOPE_UNCONDITIONAL 0u
+#define NSFS_BUDGET_BIGAPP 0
+#define NSFS_MAX_DIRECTORY_DEPTH 64u
 
-    int result = 0;
-    struct dirent *entry;
+typedef struct {
+    const char *source;
+    const char *destination;
+    uint64_t aux0;
+    uint32_t type;
+    uint32_t scope;
+    int32_t budget_id;
+    uint32_t reserved0;
+    uint8_t opaque[0x18];
+} nsfs_redirect_desc_t;
 
-    while ((entry = readdir(d)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
+typedef struct {
+    uint64_t reserved0;
+    const char *destination;
+    uint8_t zero[0x30];
+} nsfs_delete_redirect_t;
 
-        char full_path[PATH_MAX];
-        int path_len = snprintf(full_path, sizeof(full_path), "%s/%s", path, entry->d_name);
-        if (path_len < 0 || path_len >= sizeof(full_path)) {
-            result = -1;
-            break;
-        }
-
-        struct stat st;
-        if (stat(full_path, &st) != 0) {
-            result = -1;
-            break;
-        }
-
-        if (S_ISDIR(st.st_mode)) {
-            if (cleanup_directory(full_path) != 0) {
-                result = -1;
-                break;
-            }
-        }
-        // Skip files (don't delete them)
-    }
-
-    closedir(d);
-
-    if (result == 0) {
-        result = rmdir(path);
-    }
-
-    return result;
-}
+_Static_assert(sizeof(nsfs_redirect_desc_t) == 0x40,
+               "unexpected NSFS redirect descriptor size");
+_Static_assert(sizeof(nsfs_delete_redirect_t) == 0x40,
+               "unexpected NSFS delete descriptor size");
 
 static int mount2(const char *src, const char *dst, const char *type) {
     struct iovec iov[] = {
@@ -126,6 +118,7 @@ typedef struct mounted_path {
 typedef struct backport_mounts {
     char *fakelib_path;
     mounted_path_t *app0_paths;
+    mounted_path_t *app0_redirects;
 } backport_mounts_t;
 
 static int remember_mount(mounted_path_t **mounts, const char *path) {
@@ -145,8 +138,208 @@ static int remember_mount(mounted_path_t **mounts, const char *path) {
     return 0;
 }
 
+static int create_nsfs_redirect(int fd, mounted_path_t **redirects,
+                                const char *src, const char *dst,
+                                uint32_t type) {
+    nsfs_redirect_desc_t request = {0};
+    request.source = src;
+    request.destination = dst;
+    request.type = type;
+    request.scope = NSFS_SCOPE_UNCONDITIONAL;
+    request.budget_id = NSFS_BUDGET_BIGAPP;
+
+    if (ioctl(fd, NSFS_IOCTL_CREATE_REDIRECT, &request) != 0) {
+        return -1;
+    }
+    if (remember_mount(redirects, dst) != 0) {
+        nsfs_delete_redirect_t rollback = {0};
+        rollback.destination = dst;
+        ioctl(fd, NSFS_IOCTL_DELETE_REDIRECT, &rollback);
+        errno = ENOMEM;
+        return -1;
+    }
+
+    printf("[INFO] Created NSFS redirect %s -> %s\n", dst, src);
+    return 0;
+}
+
+static int create_nsfs_child_redirects(int fd, mounted_path_t **redirects,
+                                       const char *src_dir,
+                                       const char *dst_dir,
+                                       int source_root, unsigned depth) {
+    if (depth >= NSFS_MAX_DIRECTORY_DEPTH) {
+        errno = ELOOP;
+        return -1;
+    }
+
+    DIR *dir = opendir(src_dir);
+    if (!dir) {
+        return -1;
+    }
+
+    int result = 0;
+    int saved_errno = 0;
+    struct dirent *entry;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                saved_errno = errno;
+                result = -1;
+            }
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        if (source_root &&
+            (strcmp(entry->d_name, "fakelib") == 0 ||
+             strcmp(entry->d_name, "fakelib2") == 0)) {
+            continue;
+        }
+
+        char src[PATH_MAX];
+        char dst[PATH_MAX];
+        int src_len = snprintf(src, sizeof(src), "%s/%s", src_dir, entry->d_name);
+        int dst_len = snprintf(dst, sizeof(dst), "%s/%s", dst_dir, entry->d_name);
+        if (src_len < 0 || src_len >= sizeof(src) ||
+            dst_len < 0 || dst_len >= sizeof(dst)) {
+            saved_errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
+
+        struct stat src_st;
+        if (lstat(src, &src_st) != 0) {
+            saved_errno = errno;
+            result = -1;
+            break;
+        }
+
+        if (S_ISREG(src_st.st_mode)) {
+            if (create_nsfs_redirect(fd, redirects, src, dst,
+                                     NSFS_REDIRECT_PLAIN) != 0) {
+                saved_errno = errno;
+                result = -1;
+                break;
+            }
+            continue;
+        }
+        if (!S_ISDIR(src_st.st_mode)) {
+            continue;
+        }
+
+        struct stat dst_st;
+        if (stat(dst, &dst_st) == 0) {
+            if (!S_ISDIR(dst_st.st_mode)) {
+                saved_errno = ENOTDIR;
+                result = -1;
+                break;
+            }
+            if (create_nsfs_child_redirects(fd, redirects, src, dst, 0,
+                                            depth + 1) != 0) {
+                saved_errno = errno;
+                result = -1;
+                break;
+            }
+        } else if (errno == ENOENT) {
+            if (create_nsfs_redirect(fd, redirects, src, dst,
+                                     NSFS_REDIRECT_OVERLAY) != 0) {
+                saved_errno = errno;
+                result = -1;
+                break;
+            }
+        } else {
+            saved_errno = errno;
+            result = -1;
+            break;
+        }
+    }
+
+    if (closedir(dir) != 0 && result == 0) {
+        saved_errno = errno;
+        result = -1;
+    }
+    if (result != 0) {
+        errno = saved_errno ? saved_errno : EIO;
+    }
+    return result;
+}
+
+static void delete_nsfs_redirects(mounted_path_t **redirects) {
+    if (!*redirects) {
+        return;
+    }
+
+    int fd = open(NSFS_CONTROL_DEVICE, O_RDWR);
+    if (fd < 0) {
+        printf("[WARNING] Failed to open %s for redirect cleanup: %s\n",
+               NSFS_CONTROL_DEVICE, strerror(errno));
+    }
+    mounted_path_t *redirect = *redirects;
+    while (redirect) {
+        mounted_path_t *next = redirect->next;
+        if (fd >= 0) {
+            nsfs_delete_redirect_t request = {0};
+            request.destination = redirect->path;
+            if (ioctl(fd, NSFS_IOCTL_DELETE_REDIRECT, &request) != 0 &&
+                errno != ENOENT && errno != EINVAL) {
+                printf("[WARNING] Failed to remove NSFS redirect %s: %s\n",
+                       redirect->path, strerror(errno));
+            }
+        }
+        free(redirect);
+        redirect = next;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    *redirects = NULL;
+}
+
 static int mount_app_root_backport(const char *sandbox_id, const char *backport_path,
-                                   mounted_path_t **mounts) {
+                                   mounted_path_t **mounts,
+                                   mounted_path_t **redirects) {
+    char app0_path[PATH_MAX];
+    int app0_len = snprintf(app0_path, sizeof(app0_path),
+                            "/mnt/sandbox/%s/app0", sandbox_id);
+    if (app0_len < 0 || app0_len >= sizeof(app0_path)) {
+        errno = ENAMETOOLONG;
+        return 0;
+    }
+
+    struct statfs app0_fs;
+    if (statfs(app0_path, &app0_fs) == 0 &&
+        strcmp(app0_fs.f_fstypename, "nsfs") == 0) {
+        int fd = open(NSFS_CONTROL_DEVICE, O_RDWR);
+        if (fd < 0) {
+            printf("[WARNING] Failed to open %s: %s\n",
+                   NSFS_CONTROL_DEVICE, strerror(errno));
+            return 0;
+        }
+
+        int result = create_nsfs_child_redirects(
+            fd, redirects, backport_path, app0_path, 1, 0);
+        int redirect_errno = errno;
+        close(fd);
+        if (result != 0) {
+            printf("[WARNING] Failed to create package backport redirects: %s\n",
+                   strerror(redirect_errno));
+            delete_nsfs_redirects(redirects);
+            errno = redirect_errno;
+            return 0;
+        }
+
+        int count = 0;
+        for (mounted_path_t *redirect = *redirects;
+             redirect; redirect = redirect->next) {
+            count++;
+        }
+        return count;
+    }
+
     DIR *dir = opendir(backport_path);
     if (!dir) {
         printf("[WARNING] Failed to open backport directory %s: %s\n",
@@ -248,11 +441,20 @@ static char *mount_fakelibs(const char *sandbox_id, const char *fake_path, pid_t
     return fake_mount_path;
 }
 
-static void cleanup_game(pid_t pid, const char *sandbox_id, backport_mounts_t *mounts) {
-    (void)pid;
+static void cleanup_game(backport_mounts_t *mounts) {
+    // Drop redirects and the fakelib mount immediately so the sandbox can
+    // be removed by the system. Leave the sandbox directory itself alone.
+    delete_nsfs_redirects(&mounts->app0_redirects);
 
-    // app_root overlay mounts must be removed as soon as the game exits so they do not
-    // interfere with the system tearing down app0.
+    if (mounts->fakelib_path) {
+        printf("[INFO] Unmounting %s\n", mounts->fakelib_path);
+        if (unmount(mounts->fakelib_path, 0) != 0) {
+            printf("[WARNING] Failed to unmount %s: %s\n",
+                   mounts->fakelib_path, strerror(errno));
+        }
+        free(mounts->fakelib_path);
+    }
+
     mounted_path_t *mount = mounts->app0_paths;
     while (mount) {
         mounted_path_t *next = mount->next;
@@ -263,49 +465,6 @@ static void cleanup_game(pid_t pid, const char *sandbox_id, backport_mounts_t *m
         }
         free(mount);
         mount = next;
-    }
-
-    // Wait for sandbox to be cleaned up by the system
-    char sandbox_app0[PATH_MAX];
-    snprintf(sandbox_app0, sizeof(sandbox_app0), "/mnt/sandbox/%s/app0", sandbox_id);
-    printf("[INFO] Waiting for sandbox cleanup: %s\n", sandbox_app0);
-
-    int wait_count = 0;
-    struct stat sandbox_st;
-    while (stat(sandbox_app0, &sandbox_st) == 0 && wait_count < 30) {
-        sleep(1);
-        wait_count++;
-        if (wait_count % 5 == 0) {
-            printf("[DEBUG] Still waiting for sandbox cleanup... (%d seconds)\n", wait_count);
-        }
-    }
-
-    if (stat(sandbox_app0, &sandbox_st) == 0) {
-        printf("[WARNING] Sandbox still exists after 30 seconds, proceeding anyway\n");
-    } else {
-        printf("[INFO] Sandbox cleaned up after %d seconds\n", wait_count);
-    }
-
-    // Unmount the fakelibs.
-    if (mounts->fakelib_path) {
-        printf("[INFO] Unmounting %s\n", mounts->fakelib_path);
-        if (unmount(mounts->fakelib_path, 0) != 0) {
-            printf("[WARNING] Failed to unmount %s: %s\n",
-                   mounts->fakelib_path, strerror(errno));
-        }
-        free(mounts->fakelib_path);
-    }
-
-    // Remove the entire sandbox directory
-    char sandbox_dir[PATH_MAX];
-    snprintf(sandbox_dir, sizeof(sandbox_dir), "/mnt/sandbox/%s", sandbox_id);
-    printf("[INFO] Removing directory %s\n", sandbox_dir);
-    if (cleanup_directory(sandbox_dir) == 0) {
-        //notify("Backport directory removed successfully.");
-        printf("[INFO] Backport directory removed successfully\n");
-    } else {
-        notify("Backport directory failed to remove");
-        printf("[WARNING] Failed to remove directory: %s\n", strerror(errno));
     }
 
     free(mounts);
@@ -356,8 +515,10 @@ static backport_mounts_t* backport(int child_pid, const char* title_id,
         }
     }
 
+    const char *active_path = fake_path ? fake_path : backport_path;
     notify("%s is running, backporting from %s...", title_id,
-           strncmp(fake_path, "/data/", 6) ? "game sandbox" : "user data");
+           active_path && strncmp(active_path, "/data/", 6)
+               ? "game sandbox" : "user data");
     printf("[INFO] %s is running (pid %d) in sandbox %s, backporting...\n", title_id, child_pid, sandbox_id);
 
     backport_mounts_t *mounts = calloc(1, sizeof(*mounts));
@@ -373,7 +534,8 @@ static backport_mounts_t* backport(int child_pid, const char* title_id,
     int app_root_mount_count = 0;
     if (backport_path) {
         app_root_mount_count = mount_app_root_backport(
-            sandbox_id, backport_path, &mounts->app0_paths);
+            sandbox_id, backport_path, &mounts->app0_paths,
+            &mounts->app0_redirects);
     }
 
     if (mounts->fakelib_path || app_root_mount_count > 0) {
@@ -425,6 +587,34 @@ static pid_t find_pid(const char *name) {
     return pid;
 }
 
+pid_t find_pid_by_name(const char *name, bool exclude_self) {
+    (void)exclude_self;
+    return find_pid(name);
+}
+
+static volatile sig_atomic_t g_stop_requested;
+
+static void on_stop_signal(int sig) {
+    (void)sig;
+    g_stop_requested = 1;
+}
+
+void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
+}
+
+bool should_stop_requested(void) {
+    return g_stop_requested != 0;
+}
+
 static void process_game(int option, pid_t pid, int delay) {
     int kq = kqueue();
     if (kq == -1) {
@@ -446,12 +636,14 @@ static void process_game(int option, pid_t pid, int delay) {
     printf("[INFO] Waiting for pid %d to exit...\n", pid);
 
     int counter = 0;
-    while (1) {
+    while (!should_stop_requested()) {
         struct kevent event;
         struct timespec tout = {1, 0};
         int nev = kevent(kq, NULL, 0, &event, 1,  &tout);
 
         if (nev < 0) {
+            if (errno == EINTR)
+                continue;
             printf("[WARNING] kevent wait failed: %s\n", strerror(errno));
             close(kq);
             return;
@@ -494,20 +686,199 @@ static int find_highest_sandbox_number(const char* title_id) {
     return highest;
 }
 
-static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id) {
-    int do_kstuff_toggle = 1;
-    int do_backport = 1;
+static int copy_game_title(char dest[10], const char *title_id) {
+    if (!title_id || strnlen(title_id, 10) < 9)
+        return 0;
+    memcpy(dest, title_id, 9);
+    dest[9] = '\0';
+    return strncmp(dest, "PPSA", 4) == 0 || strncmp(dest, "CUSA", 4) == 0;
+}
 
-    // Find highest sandbox number
-    int sandbox_num = find_highest_sandbox_number(title_id);
-    if (sandbox_num == -1) {
-        printf("[WARNING] No sandbox found for %s\n", title_id);
-        return;
+static backport_mounts_t *build_backport_mounts(pid_t child_pid, const char *title_id,
+                                                const char *sandbox_id) {
+    struct stat st;
+    char fakelib_src_path[PATH_MAX];
+    char backport_src_path[PATH_MAX];
+    int has_fakelib = 0;
+    int has_app_root = 0;
+
+    if (stat("/data/autokstuff/backport.off", &st) == 0)
+        return NULL;
+
+    snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+             "/data/autokstuff/fakelib/%s.off", title_id);
+    if (stat(fakelib_src_path, &st) == 0)
+        return NULL;
+
+    // Locate fakelib. Default order: sandbox, then /data. An enabled
+    // backport's fakelib takes priority over both locations.
+    snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+             "/data/autokstuff/fakelib/%s.override", title_id);
+    int data_first = (stat(fakelib_src_path, &st) == 0);
+
+    snprintf(backport_src_path, sizeof(backport_src_path),
+             "/data/autokstuff/backport/%s.override", title_id);
+    int backport_enabled = (stat(backport_src_path, &st) == 0);
+
+    snprintf(backport_src_path, sizeof(backport_src_path),
+             "/data/autokstuff/backport/%s", title_id);
+    has_app_root = (backport_enabled &&
+                    stat(backport_src_path, &st) == 0 &&
+                    S_ISDIR(st.st_mode));
+
+    if (has_app_root) {
+        snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+                 "%s/fakelib", backport_src_path);
+        has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
+                       S_ISDIR(st.st_mode));
     }
 
-    // Build sandbox_id
+    for (int i = 0; i < 2 && !has_fakelib; i++) {
+        if ((i == 0) == data_first)
+            snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+                     "/data/autokstuff/fakelib/%s", title_id);
+        else
+            snprintf(fakelib_src_path, sizeof(fakelib_src_path),
+                     "/mnt/sandbox/%s/app0/fakelib", sandbox_id);
+        has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
+                       S_ISDIR(st.st_mode));
+    }
+
+    if (!has_fakelib && !has_app_root)
+        return NULL;
+
+    return backport(child_pid, title_id,
+                    has_fakelib ? fakelib_src_path : NULL,
+                    has_app_root ? backport_src_path : NULL,
+                    sandbox_id);
+}
+
+#define READY_BACKPORT_SLOTS 4
+
+typedef struct ready_backport {
+    int valid;
+    char title_id[10];
     char sandbox_id[14];
-    snprintf(sandbox_id, sizeof(sandbox_id), "%s_%03d", title_id, sandbox_num);
+    backport_mounts_t *mounts;
+} ready_backport_t;
+
+static pthread_mutex_t g_backport_mu = PTHREAD_MUTEX_INITIALIZER;
+static ready_backport_t g_ready_backports[READY_BACKPORT_SLOTS];
+
+static ready_backport_t *find_ready_backport_locked(const char *title_id) {
+    for (int i = 0; i < READY_BACKPORT_SLOTS; i++) {
+        if (g_ready_backports[i].valid &&
+            strcmp(g_ready_backports[i].title_id, title_id) == 0)
+            return &g_ready_backports[i];
+    }
+    return NULL;
+}
+
+static void store_ready_backport(const char *title_id, const char *sandbox_id,
+                                 backport_mounts_t *mounts) {
+    ready_backport_t replaced = {0};
+
+    pthread_mutex_lock(&g_backport_mu);
+    ready_backport_t *slot = find_ready_backport_locked(title_id);
+    if (!slot) {
+        for (int i = 0; i < READY_BACKPORT_SLOTS; i++) {
+            if (!g_ready_backports[i].valid) {
+                slot = &g_ready_backports[i];
+                break;
+            }
+        }
+    }
+    if (!slot)
+        slot = &g_ready_backports[0];
+    if (slot->valid)
+        replaced = *slot;
+
+    memset(slot, 0, sizeof(*slot));
+    slot->valid = 1;
+    snprintf(slot->title_id, sizeof(slot->title_id), "%s", title_id);
+    snprintf(slot->sandbox_id, sizeof(slot->sandbox_id), "%s", sandbox_id);
+    slot->mounts = mounts;
+    pthread_mutex_unlock(&g_backport_mu);
+
+    if (replaced.valid && replaced.mounts && replaced.mounts != mounts)
+        cleanup_game(replaced.mounts);
+}
+
+static int take_ready_backport(const char *title_id, char sandbox_id[14],
+                               backport_mounts_t **mounts) {
+    int found = 0;
+
+    pthread_mutex_lock(&g_backport_mu);
+    ready_backport_t *slot = find_ready_backport_locked(title_id);
+    if (slot) {
+        snprintf(sandbox_id, 14, "%s", slot->sandbox_id);
+        *mounts = slot->mounts;
+        memset(slot, 0, sizeof(*slot));
+        found = 1;
+    }
+    pthread_mutex_unlock(&g_backport_mu);
+    return found;
+}
+
+static int on_shellcore_launch(const char *title_id) {
+    char title[10];
+    if (!copy_game_title(title, title_id))
+        return 0;
+    printf("[INFO] Launch request for %s\n", title);
+    return 0;
+}
+
+static int on_shellcore_launch_failed(const char *title_id) {
+    char title[10];
+    char sandbox_id[14];
+    backport_mounts_t *mounts = NULL;
+
+    if (!copy_game_title(title, title_id))
+        return 0;
+    if (!take_ready_backport(title, sandbox_id, &mounts))
+        return 0;
+    printf("[INFO] Launch failed for %s, releasing backport\n", title);
+    if (mounts)
+        cleanup_game(mounts);
+    return 0;
+}
+
+static int on_shellcore_sandbox_ready(const char *title_id) {
+    char title[10];
+    char sandbox_id[14];
+    int sandbox_num;
+    backport_mounts_t *mounts;
+
+    if (!copy_game_title(title, title_id))
+        return 0;
+
+    sandbox_num = find_highest_sandbox_number(title);
+    if (sandbox_num == -1) {
+        printf("[WARNING] No sandbox found for %s\n", title);
+        return ENOENT;
+    }
+
+    snprintf(sandbox_id, sizeof(sandbox_id), "%s_%03d", title, sandbox_num);
+    mounts = build_backport_mounts(0, title, sandbox_id);
+    store_ready_backport(title, sandbox_id, mounts);
+    return 0;
+}
+
+static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id) {
+    int do_kstuff_toggle = 1;
+    char sandbox_id[14];
+    backport_mounts_t *mounts = NULL;
+    int prepared = take_ready_backport(title_id, sandbox_id, &mounts);
+
+    if (!prepared) {
+        int sandbox_num = find_highest_sandbox_number(title_id);
+        if (sandbox_num == -1) {
+            printf("[WARNING] No sandbox found for %s\n", title_id);
+            return;
+        }
+        snprintf(sandbox_id, sizeof(sandbox_id), "%s_%03d", title_id, sandbox_num);
+        mounts = build_backport_mounts(child_pid, title_id, sandbox_id);
+    }
 
     // Check if autokstuff exists
     char autokstuff_src_path[PATH_MAX];
@@ -534,85 +905,17 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
         do_kstuff_toggle = 0;
     }
 
-    char fakelib_src_path[PATH_MAX];
-    char backport_src_path[PATH_MAX];
-    int has_fakelib = 0;
-    int has_app_root = 0;
-
-    // Disable switches check
-    if (stat("/data/autokstuff/backport.off", &st) == 0) {
-        do_backport = 0;
-    }
-    if (do_backport) {
-        snprintf(fakelib_src_path, sizeof(fakelib_src_path),
-                 "/data/autokstuff/fakelib/%s.off", title_id);
-        if (stat(fakelib_src_path, &st) == 0) {
-            do_backport = 0;
-        }
-    }
-
-    // Locate fakelib. Default order: sandbox, then /data. An enabled
-    // backport's fakelib takes priority over both locations.
-    if (do_backport) {
-        snprintf(fakelib_src_path, sizeof(fakelib_src_path),
-                 "/data/autokstuff/fakelib/%s.override", title_id);
-        int data_first = (stat(fakelib_src_path, &st) == 0);
-
-        snprintf(backport_src_path, sizeof(backport_src_path),
-                 "/data/autokstuff/backport/%s.override", title_id);
-        int backport_enabled = (stat(backport_src_path, &st) == 0);
-
-        snprintf(backport_src_path, sizeof(backport_src_path),
-                 "/data/autokstuff/backport/%s", title_id);
-        has_app_root = (backport_enabled &&
-                        stat(backport_src_path, &st) == 0 &&
-                        S_ISDIR(st.st_mode));
-
-        // An enabled backport's own fakelib takes priority over all other
-        // fakelib locations.
-        if (has_app_root) {
-            snprintf(fakelib_src_path, sizeof(fakelib_src_path),
-                     "%s/fakelib", backport_src_path);
-            has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
-                           S_ISDIR(st.st_mode));
-        }
-
-        for (int i = 0; i < 2 && !has_fakelib; i++) {
-            if ((i == 0) == data_first)
-                snprintf(fakelib_src_path, sizeof(fakelib_src_path),
-                         "/data/autokstuff/fakelib/%s", title_id);
-            else
-                snprintf(fakelib_src_path, sizeof(fakelib_src_path),
-                         "/mnt/sandbox/%s/app0/fakelib", sandbox_id);
-            has_fakelib = (stat(fakelib_src_path, &st) == 0 &&
-                           S_ISDIR(st.st_mode));
-        }
-
-        if (!has_fakelib && !has_app_root) {
-            do_backport = 0;
-        }
-    }
-
-    backport_mounts_t *mounts = NULL;
-
-    if (do_backport) {
-        mounts = backport(child_pid, title_id,
-                          has_fakelib ? fakelib_src_path : NULL,
-                          has_app_root ? backport_src_path : NULL,
-                          sandbox_id);
-    }
-
     if (do_kstuff_toggle) {
         notify("%s is running, auto disable kstuff in %ds...", title_id, delay);
         printf("[INFO] %s is running (pid %d) in sandbox %s, auto disable kstuff in %ds...\n", title_id, child_pid, sandbox_id, delay);
     }
 
-    if (do_kstuff_toggle || do_backport) {
+    if (do_kstuff_toggle || mounts) {
         process_game(option, child_pid, delay);
     }
 
-    if (do_backport && mounts) {
-        cleanup_game(child_pid, sandbox_id, mounts);
+    if (mounts) {
+        cleanup_game(mounts);
     }
 }
 
@@ -651,21 +954,44 @@ int main() {
         return -1;
     }
 
+    install_signal_handlers();
+
     notify("autokstuff v" APP_VERSION " By SunnyQeen");
     printf("[INFO] Monitoring SceSysCore.elf (pid %d) for game launches...\n", syscore_pid);
 
+    static const sm_shellcore_service_callbacks_t shellcore_callbacks = {
+        .on_launch = on_shellcore_launch,
+        .on_launch_failed = on_shellcore_launch_failed,
+        .on_sandbox_ready = on_shellcore_sandbox_ready,
+    };
+    sm_shellcore_service_set_callbacks(&shellcore_callbacks);
+    if (!sm_shellcore_service_start()) {
+        printf("[WARNING] ShellCore backport service failed to start: %s\n",
+               strerror(errno));
+    }
+    if (!sm_shellcore_hooks_start()) {
+        printf("[WARNING] ShellCore hook failed to start: %s\n",
+               strerror(errno));
+    }
+
     pid_t child_pid = -1;
 
-    while (1) {
+    while (!should_stop_requested()) {
         struct kevent event;
         int nev = kevent(kq, NULL, 0, &event, 1, NULL);
 
         if (nev < 0) {
+            if (errno == EINTR)
+                continue;
             perror("kevent");
             continue;
         }
 
         if (nev == 0) continue;
+
+        if (event.fflags & NOTE_EXEC) {
+            sm_shellcore_hooks_refresh();
+        }
 
         if (event.fflags & NOTE_CHILD) {
             child_pid = event.ident;
@@ -693,6 +1019,9 @@ int main() {
         }
     }
 
+    printf("[INFO] Shutdown requested, stopping ShellCore hook and service\n");
+    sm_shellcore_hooks_stop();
+    sm_shellcore_service_stop();
     close(kq);
     return 0;
 }

@@ -36,7 +36,8 @@ Automatically pause Kstuff when running homebrew games on your PS5 using the Kst
    `/data/autokstuff/backport/PPSA12345.override`.\
    Entries directly inside this folder are the `app_root` overlay and are\
    mounted onto matching paths in the game's `app_root`.\
-   The matching destination file or folder must already exist.\
+   Package games use NSFS redirects; dump games use unionfs/nullfs mounts.\
+   For dump games, the matching destination file or folder must already exist.\
    All mounts are removed when the game exits.\
    If the backport contains a `fakelib` folder,\
    it is mounted before checking the other fakelib locations and\
@@ -49,4 +50,5 @@ Automatically pause Kstuff when running homebrew games on your PS5 using the Kst
    \
    Thanks\
        `https://github.com/EchoStretch/kstuff-toggle`\
-       `https://github.com/BestPig/BackPork`
+       `https://github.com/BestPig/BackPork`\
+       `https://github.com/drakmor/ShadowMountPlus`
