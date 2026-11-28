@@ -820,11 +820,127 @@ static int take_ready_backport(const char *title_id, char sandbox_id[14],
     return found;
 }
 
+static char *read_whole_file(const char *path, size_t *size_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return NULL;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || st.st_size > 1024 * 1024) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t size = (size_t)st.st_size;
+    char *data = malloc(size > 0 ? size : 1);
+    if (!data) {
+        close(fd);
+        return NULL;
+    }
+
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = read(fd, data + done, size - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            free(data);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0)
+            break;
+        done += (size_t)n;
+    }
+    close(fd);
+    if (done != size) {
+        free(data);
+        return NULL;
+    }
+
+    *size_out = size;
+    return data;
+}
+
+static int file_matches(const char *path, const char *data, size_t size) {
+    size_t other_size = 0;
+    char *other = read_whole_file(path, &other_size);
+    if (!other)
+        return 0;
+    int same = other_size == size &&
+               (size == 0 || memcmp(other, data, size) == 0);
+    free(other);
+    return same;
+}
+
+static int replace_file(const char *path, const char *data, size_t size) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0777);
+    if (fd < 0)
+        return -1;
+
+    size_t done = 0;
+    while (done < size) {
+        ssize_t n = write(fd, data + done, size - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    if (close(fd) != 0)
+        return -1;
+    return 0;
+}
+
+static void sync_backport_appmeta(const char *title) {
+    struct stat st;
+    char path[PATH_MAX];
+
+    if (stat("/data/autokstuff/backport.off", &st) == 0)
+        return;
+    snprintf(path, sizeof(path), "/data/autokstuff/fakelib/%s.off", title);
+    if (stat(path, &st) == 0)
+        return;
+    snprintf(path, sizeof(path), "/data/autokstuff/backport/%s.override", title);
+    if (stat(path, &st) != 0)
+        return;
+
+    snprintf(path, sizeof(path),
+             "/data/autokstuff/backport/%s/sce_sys/param.json", title);
+    size_t source_size = 0;
+    char *source = read_whole_file(path, &source_size);
+    if (!source)
+        return;
+
+    const char *destinations[] = {
+        "/user/appmeta/%s/param.json",
+        "/system_data/priv/appmeta/%s/param.json",
+    };
+    for (size_t i = 0; i < sizeof(destinations) / sizeof(destinations[0]); i++) {
+        char dest[PATH_MAX];
+        int dest_len = snprintf(dest, sizeof(dest), destinations[i], title);
+        if (dest_len < 0 || dest_len >= (int)sizeof(dest))
+            continue;
+        if (file_matches(dest, source, source_size))
+            continue;
+        if (replace_file(dest, source, source_size) != 0) {
+            printf("[WARNING] Failed to replace %s: %s\n", dest, strerror(errno));
+            continue;
+        }
+        printf("[INFO] Replaced %s from backport param.json\n", dest);
+    }
+    free(source);
+}
+
 static int on_shellcore_launch(const char *title_id) {
     char title[10];
     if (!copy_game_title(title, title_id))
         return 0;
     printf("[INFO] Launch request for %s\n", title);
+    sync_backport_appmeta(title);
     return 0;
 }
 
