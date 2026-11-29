@@ -10,6 +10,7 @@ Automatically pause Kstuff when running homebrew games on your PS5 using the Kst
    To enable the automode.\
    Create `autokstuff` file in the root folder of your dump.\
    In the file is a single line number, means the seconds to wait until disable `kstuff`.\
+   See `sample/autokstuff`.\
    \
    For PS4 fpkg game\
    You can also create a file named by title id in `/data/autokstuff/`.\
@@ -46,7 +47,17 @@ Automatically pause Kstuff when running homebrew games on your PS5 using the Kst
    To disable `BackPork` function.\
    Create new empty file `/data/autokstuff/backport.off` to disable for all.\
    Or `/data/autokstuff/fakelib/PPSA12345.off` to disable for the target title id.\
-   `.off` always takes priority over `.override`.\
+   `.off` always takes priority over `.override`.
+
+### Fan target temperature
+
+   When a game is running, the fan target temperature is read from `/data/autokstuff/fan_target`.\
+   The file contains one temperature, for example `70`, `70C`, or `158F`.\
+   A bare number and `C` are Celsius. `F` is Fahrenheit and is converted to Celsius.\
+   `158F` is the same target as `70C`.\
+   Supported targets are 50C to 91C. Other values are ignored.\
+   A missing file leaves the current fan target unchanged.\
+   See `sample/fan_target`.\
    \
    Thanks\
        `https://github.com/EchoStretch/kstuff-toggle`\

@@ -11,6 +11,7 @@ add_executable(autokstuff
     main.c
     kstuff_toggle.c
     smp/sm_kstuff.c
+    smp/sm_fan.c
     smp/sm_shellcore_hooks.c
     smp/sm_shellcore_offsets.c
     smp/sm_shellcore_remote.c

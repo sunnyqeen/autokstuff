@@ -17,12 +17,14 @@
 #include <sys/user.h>
 #include <sys/time.h>
 
+#include "smp/sm_fan.h"
 #include "smp/sm_runtime.h"
 #include "smp/sm_shellcore_hooks.h"
 #include "smp/sm_shellcore_service.h"
 
 #define APP_VERSION "1.5"
 #define PAYLOAD_NAME "autokstuff.elf"
+#define FAN_TARGET_PATH "/data/autokstuff/fan_target"
 
 typedef struct notify_request {
     char unused[45];
@@ -36,9 +38,18 @@ typedef struct app_info {
     char unknown2[0x3c];
 } app_info_t;
 
+enum {
+    SYSTEM_STATE_MGR_STATE_WORKING = 1000u,
+};
+
 extern int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
 extern int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 extern int kstuff_toggle(int option, int enable);
+extern int sceKernelOpenEventFlag(void **handle, const char *name);
+extern int sceKernelPollEventFlag(void *handle, uint64_t bit_pattern,
+                                  unsigned int wait_mode, uint64_t *result_pattern);
+extern int sceKernelCloseEventFlag(void *handle);
+extern int sceLncUtilGetAppIdOfRunningBigApp(void);
 
 static void notify(const char* fmt, ...) {
     notify_request_t req = {};
@@ -615,7 +626,105 @@ bool should_stop_requested(void) {
     return g_stop_requested != 0;
 }
 
-static void process_game(int option, pid_t pid, int delay) {
+static int parse_fan_target(const char *text, unsigned *target_c_out) {
+    const char *cursor = text;
+    char *end = NULL;
+    unsigned long value;
+    int fahrenheit = 0;
+
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' ||
+           *cursor == '\n')
+        cursor++;
+    if (*cursor < '0' || *cursor > '9')
+        return -1;
+
+    errno = 0;
+    value = strtoul(cursor, &end, 10);
+    if (end == cursor || errno == ERANGE || value > 999ul)
+        return -1;
+
+    cursor = end;
+    while (*cursor == ' ' || *cursor == '\t')
+        cursor++;
+    if (*cursor == 'F' || *cursor == 'f') {
+        fahrenheit = 1;
+        cursor++;
+    } else if (*cursor == 'C' || *cursor == 'c') {
+        cursor++;
+    }
+    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' ||
+           *cursor == '\n')
+        cursor++;
+    if (*cursor != '\0')
+        return -1;
+
+    if (fahrenheit) {
+        if (value < 32ul)
+            return -1;
+        value = ((value - 32ul) * 5ul + 4ul) / 9ul;
+    }
+
+    *target_c_out = (unsigned)value;
+    return 0;
+}
+
+static int read_fan_target(unsigned *target_c_out) {
+    char text[32];
+    int fd = open(FAN_TARGET_PATH, O_RDONLY);
+    int count;
+    int saved_errno;
+
+    if (fd < 0)
+        return -1;
+
+    count = read(fd, text, sizeof(text) - 1);
+    saved_errno = errno;
+    close(fd);
+    if (count < 0) {
+        errno = saved_errno;
+        return -1;
+    }
+    if (count == (int)sizeof(text) - 1) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+
+    text[count] = '\0';
+    if (parse_fan_target(text, target_c_out) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+static void apply_running_game_fan_target(const char *title_id) {
+    unsigned target_c;
+
+    if (read_fan_target(&target_c) != 0) {
+        if (errno != ENOENT)
+            printf("[WARNING] Failed to read fan target: %s\n", strerror(errno));
+        return;
+    }
+
+    if (sm_fan_apply_game_target(title_id, target_c) == 0) {
+        unsigned target_f = (target_c * 9u + 2u) / 5u + 32u;
+        notify("%s fan target %uC/%uF", title_id, target_c, target_f);
+    }
+}
+
+
+static time_t fan_target_sec(void) {
+    struct stat st;
+
+    if (stat(FAN_TARGET_PATH, &st) != 0) {
+        return -1;
+    }
+
+    return st.st_mtim.tv_sec;
+}
+
+static void process_game(int option, pid_t pid, int delay, const char *title_id,
+                         time_t fan_sec) {
     int kq = kqueue();
     if (kq == -1) {
         perror("kqueue");
@@ -635,7 +744,25 @@ static void process_game(int option, pid_t pid, int delay) {
 
     printf("[INFO] Waiting for pid %d to exit...\n", pid);
 
+    void *state_handle = NULL;
+    uint64_t state_pattern = 0;
+    int state_poll_warned = 0;
+    if (fan_sec >= 0) {
+        int open_ret = sceKernelOpenEventFlag(&state_handle, "SceSystemStateMgrInfo");
+        if (open_ret != 0) {
+            printf("[WARNING] sceKernelOpenEventFlag error %08x\n", open_ret);
+            state_handle = NULL;
+        } else if (sceKernelPollEventFlag(state_handle, 0xFFFF, 0x02,
+                                          &state_pattern) != 0) {
+            state_pattern = 0;
+        }
+    }
+
     int counter = 0;
+    int fan_apply_pending = fan_sec >= 0;
+    if (fan_apply_pending)
+        printf("[INFO] %s fan target pending: game started\n", title_id);
+
     while (!should_stop_requested()) {
         struct kevent event;
         struct timespec tout = {1, 0};
@@ -645,6 +772,8 @@ static void process_game(int option, pid_t pid, int delay) {
             if (errno == EINTR)
                 continue;
             printf("[WARNING] kevent wait failed: %s\n", strerror(errno));
+            if (state_handle)
+                sceKernelCloseEventFlag(state_handle);
             close(kq);
             return;
         }
@@ -654,14 +783,52 @@ static void process_game(int option, pid_t pid, int delay) {
             break;
         }
 
-        if (nev == 0 && delay > 0) {
-          if(counter >= 0 && ++counter == delay) {
-            kstuff_toggle(option, 0);
-            counter = -1;
-          }
+        if (nev == 0) {
+            if (state_handle) {
+                uint64_t pattern = 0;
+                int poll_ret = sceKernelPollEventFlag(state_handle, 0xFFFF, 0x02,
+                                                      &pattern);
+                if (poll_ret == 0) {
+                    if (pattern != state_pattern &&
+                        (pattern & 0xFFFF) == SYSTEM_STATE_MGR_STATE_WORKING) {
+                        printf("[INFO] %s fan target pending: system state working\n",
+                               title_id);
+                        fan_apply_pending = 1;
+                    }
+                    state_pattern = pattern;
+                } else if (!state_poll_warned) {
+                    printf("[WARNING] sceKernelPollEventFlag error %08x\n", poll_ret);
+                    state_poll_warned = 1;
+                }
+            }
+
+            if (fan_sec >= 0) {
+                time_t sec = fan_target_sec();
+                if (sec >= 0 && sec != fan_sec) {
+                    printf("[INFO] %s fan target pending: %s timestamp changed\n",
+                           title_id, FAN_TARGET_PATH);
+                    fan_apply_pending = 1;
+                }
+                fan_sec = sec;
+            }
+
+            if (fan_apply_pending) {
+                int app_id = sceLncUtilGetAppIdOfRunningBigApp();
+                if (app_id > 0) {
+                    apply_running_game_fan_target(title_id);
+                    fan_apply_pending = 0;
+                }
+            }
+
+            if (delay > 0 && counter >= 0 && ++counter == delay) {
+                kstuff_toggle(option, 0);
+                counter = -1;
+            }
         }
     }
 
+    if (state_handle)
+        sceKernelCloseEventFlag(state_handle);
     close(kq);
     if (delay > 0) {
         kstuff_toggle(option, 1);
@@ -1026,9 +1193,9 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
         printf("[INFO] %s is running (pid %d) in sandbox %s, auto disable kstuff in %ds...\n", title_id, child_pid, sandbox_id, delay);
     }
 
-    if (do_kstuff_toggle || mounts) {
-        process_game(option, child_pid, delay);
-    }
+    time_t sec = fan_target_sec();
+    if (do_kstuff_toggle || mounts || sec >= 0)
+        process_game(option, child_pid, delay, title_id, sec);
 
     if (mounts) {
         cleanup_game(mounts);
