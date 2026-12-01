@@ -218,6 +218,35 @@ static int open_listener(void) {
   return fd;
 }
 
+// Publish a new listener. The previous fd is closed only when it is still the
+// service listener, so a concurrent stop cannot be double-closed.
+static bool replace_listener(int *listen_fd) {
+  int fd = open_listener();
+  int previous = -1;
+
+  if (fd < 0) {
+    printf("[WARNING] ShellCore listener restore failed: %s\n", strerror(errno));
+    return false;
+  }
+
+  pthread_mutex_lock(&g_service.mutex);
+  if (g_service.stop_requested) {
+    pthread_mutex_unlock(&g_service.mutex);
+    close(fd);
+    (void)unlink(SM_SHELLCORE_SOCKET_PATH);
+    return false;
+  }
+  if (g_service.listen_fd == *listen_fd)
+    previous = g_service.listen_fd;
+  g_service.listen_fd = fd;
+  *listen_fd = fd;
+  pthread_mutex_unlock(&g_service.mutex);
+
+  if (previous >= 0)
+    close(previous);
+  return true;
+}
+
 static void *service_thread_main(void *arg) {
   int listen_fd = g_service.listen_fd;
   (void)arg;
@@ -226,22 +255,27 @@ static void *service_thread_main(void *arg) {
     int client;
     struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
 
-    pthread_mutex_lock(&g_service.mutex);
-    if (g_service.stop_requested) {
-      pthread_mutex_unlock(&g_service.mutex);
-      break;
-    }
-    pthread_mutex_unlock(&g_service.mutex);
-
     client = accept(listen_fd, NULL, NULL);
     if (client < 0) {
-      if (errno == EINTR)
+      int accept_error = errno;
+
+      if (accept_error == EINTR)
         continue;
+
       pthread_mutex_lock(&g_service.mutex);
-      if (!g_service.stop_requested)
-        printf("[WARNING] ShellCore accept failed: %s\n", strerror(errno));
+      if (g_service.stop_requested) {
+        pthread_mutex_unlock(&g_service.mutex);
+        break;
+      }
       pthread_mutex_unlock(&g_service.mutex);
-      break;
+
+      printf("[WARNING] ShellCore accept failed: %s\n", strerror(accept_error));
+      sleep(1);
+      if (replace_listener(&listen_fd)) {
+        printf("[INFO] ShellCore service listening on %s\n",
+               SM_SHELLCORE_SOCKET_PATH);
+      }
+      continue;
     }
 
     (void)setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
