@@ -563,7 +563,7 @@ static backport_mounts_t* backport(int child_pid, const char* title_id,
 }
 
 // from john-tornblom
-static pid_t find_pid(const char *name) {
+static pid_t find_pid(const char *name, const char *alternate_name) {
     int mib[4] = {1, 14, 8, 0};
     pid_t mypid = getpid();
     pid_t pid = -1;
@@ -589,7 +589,9 @@ static pid_t find_pid(const char *name) {
         char *ki_tdname = (char *)&ptr[447];
 
         ptr += ki_structsize;
-        if (!strcmp(name, ki_tdname) && ki_pid != mypid) {
+        if ((!strcmp(name, ki_tdname) ||
+             (alternate_name && !strcmp(alternate_name, ki_tdname))) &&
+            ki_pid != mypid) {
             pid = ki_pid;
         }
     }
@@ -601,7 +603,46 @@ static pid_t find_pid(const char *name) {
 
 pid_t find_pid_by_name(const char *name, bool exclude_self) {
     (void)exclude_self;
-    return find_pid(name);
+    return find_pid(name, NULL);
+}
+
+static pid_t find_shellcore_pid(void) {
+    return find_pid("SceShellCore", "SceShellCore.elf");
+}
+
+static bool is_pid_shellcore(pid_t pid) {
+    if (pid <= 0)
+        return false;
+
+    int mib[4] = {1, 14, 8, 0};
+    size_t buf_size;
+    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0)
+        return false;
+
+    uint8_t *buf = malloc(buf_size);
+    if (!buf)
+        return false;
+
+    if (sysctl(mib, 4, buf, &buf_size, NULL, 0) != 0) {
+        free(buf);
+        return false;
+    }
+
+    bool is_shellcore = false;
+    for (uint8_t *ptr = buf; ptr < buf + buf_size;) {
+        int ki_structsize = *(int *)ptr;
+        pid_t ki_pid = *(pid_t *)&ptr[72];
+        if (ki_pid == pid) {
+            const char *ki_tdname = (const char *)&ptr[447];
+            is_shellcore = strcmp(ki_tdname, "SceShellCore") == 0 ||
+                           strcmp(ki_tdname, "SceShellCore.elf") == 0;
+            break;
+        }
+        ptr += ki_structsize;
+    }
+
+    free(buf);
+    return is_shellcore;
 }
 
 static volatile sig_atomic_t g_stop_requested;
@@ -1203,11 +1244,56 @@ static void kstuff_toggle_game(int option, pid_t child_pid, const char *title_id
     }
 }
 
+static void handle_new_process(const struct kevent *event, pid_t *child_pid) {
+    if (event->fflags & NOTE_CHILD) {
+        *child_pid = event->ident;
+    }
+
+    if (event->fflags & NOTE_EXEC && *child_pid != -1 &&
+        event->ident == *child_pid) {
+        app_info_t appinfo = {0};
+        if (sceKernelGetAppInfo(*child_pid, &appinfo) != 0) {
+            *child_pid = -1;
+            return;
+        }
+
+        char title_id[10] = {0};
+        memcpy(title_id, appinfo.title_id, 9);
+
+        // Check if it's a PPSA/CUSA game
+        int option = strncmp(title_id, "PPSA", 4) == 0 ? 1 : (strncmp(title_id, "CUSA", 4) == 0 ? 2 : 0);
+        if (!option) {
+            *child_pid = -1;
+            return;
+        }
+
+        kstuff_toggle_game(option, *child_pid, title_id);
+        *child_pid = -1;
+    }
+}
+
+static void refresh_shellcore_hooks(pid_t *shellcore_pid) {
+    if (is_pid_shellcore(*shellcore_pid))
+        return;
+
+    pid_t current_shellcore_pid = find_shellcore_pid();
+    if (current_shellcore_pid > 0 &&
+        current_shellcore_pid != *shellcore_pid) {
+        printf("[INFO] ShellCore pid changed from %d to %d, refreshing hooks\n",
+               *shellcore_pid, current_shellcore_pid);
+        if (sm_shellcore_hooks_refresh()) {
+            *shellcore_pid = current_shellcore_pid;
+        } else {
+            printf("[WARNING] ShellCore hook refresh failed\n");
+        }
+    }
+}
+
 int main() {
     syscall(SYS_thr_set_name, -1, PAYLOAD_NAME);
 
     int pid;
-    while ((pid = find_pid(PAYLOAD_NAME)) > 0) {
+    while ((pid = find_pid(PAYLOAD_NAME, NULL)) > 0) {
         if (kill(pid, SIGKILL)) {
             return -1;
         }
@@ -1215,7 +1301,7 @@ int main() {
         sleep(1);
     }
 
-    pid_t syscore_pid = find_pid("SceSysCore.elf");
+    pid_t syscore_pid = find_pid("SceSysCore.elf", NULL);
     if (syscore_pid == -1) {
         printf("[WARNING] Failed to find SceSysCore.elf pid\n");
         return -1;
@@ -1270,6 +1356,7 @@ int main() {
                strerror(errno));
     }
 
+    pid_t shellcore_pid = find_shellcore_pid();
     pid_t child_pid = -1;
 
     while (!should_stop_requested()) {
@@ -1284,35 +1371,9 @@ int main() {
         }
 
         if (nev == 0) continue;
-
-        if (event.fflags & NOTE_EXEC) {
-            sm_shellcore_hooks_refresh();
-        }
-
-        if (event.fflags & NOTE_CHILD) {
-            child_pid = event.ident;
-        }
-
-        if (event.fflags & NOTE_EXEC && child_pid != -1 && event.ident == child_pid) {
-            app_info_t appinfo = {0};
-            if (sceKernelGetAppInfo(child_pid, &appinfo) != 0) {
-                child_pid = -1;
-                continue;
-            }
-
-            char title_id[10] = {0};
-            memcpy(title_id, appinfo.title_id, 9);
-
-            // Check if it's a PPSA/CUSA game
-            int option = strncmp(title_id, "PPSA", 4) == 0 ? 1 : (strncmp(title_id, "CUSA", 4) == 0 ? 2 : 0);
-            if (!option) {
-                child_pid = -1;
-                continue;
-            }
-
-            kstuff_toggle_game(option, child_pid, title_id);
-            child_pid = -1;
-        }
+        handle_new_process(&event, &child_pid);
+        if (event.fflags & NOTE_EXEC)
+            refresh_shellcore_hooks(&shellcore_pid);
     }
 
     printf("[INFO] Shutdown requested, stopping ShellCore hook and service\n");
