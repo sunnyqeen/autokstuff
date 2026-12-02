@@ -156,6 +156,15 @@ kstuff_toggle(int option, int enable) {
     sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xddda70;
     break;
 
+  case 0x14000000:
+  case 0x14100000:
+  case 0x14200000:
+  case 0x14220000:
+  case 0x14230000:
+    sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdeddb8;
+    sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdedf48;
+    break;
+
   default:
     notify("Unsupported firmware");
     return -1;
