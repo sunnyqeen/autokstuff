@@ -18,6 +18,7 @@
 #include <sys/time.h>
 
 #include "smp/sm_fan.h"
+#include "smp/sm_kstuff.h"
 #include "smp/sm_runtime.h"
 #include "smp/sm_shellcore_hooks.h"
 #include "smp/sm_shellcore_service.h"
@@ -1247,6 +1248,18 @@ int main() {
         .on_launch_failed = on_shellcore_launch_failed,
         .on_sandbox_ready = on_shellcore_sandbox_ready,
     };
+
+    printf("[INFO] Waiting for kstuff before starting ShellCore service...\n");
+    while (!sm_kstuff_is_loaded() && !should_stop_requested()) {
+        sleep(1);
+    }
+
+    if (should_stop_requested()) {
+        close(kq);
+        return 0;
+    }
+
+    printf("[INFO] kstuff loaded, starting ShellCore service\n");
     sm_shellcore_service_set_callbacks(&shellcore_callbacks);
     if (!sm_shellcore_service_start()) {
         printf("[WARNING] ShellCore backport service failed to start: %s\n",
