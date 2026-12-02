@@ -1,4 +1,4 @@
-name: dump_runner
+name: build_autokstuff
 
 on:
   push:
