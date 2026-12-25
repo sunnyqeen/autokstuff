@@ -161,6 +161,8 @@ kstuff_toggle(int option, int enable) {
   case 0x14200000:
   case 0x14220000:
   case 0x14230000:
+  case 0x14400000:
+  case 0x14420000:
     sysentvec     = KERNEL_ADDRESS_DATA_BASE + 0xdeddb8;
     sysentvec_ps4 = KERNEL_ADDRESS_DATA_BASE + 0xdedf48;
     break;
